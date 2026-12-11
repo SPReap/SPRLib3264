@@ -1,0 +1,173 @@
+name: Core API 19 full test
+
+# One manual run that tests Xray and sing-box on Android 4.4 (API 19) and 8.0 (API 26, control):
+# start, SOCKS, VLESS, Reality (TLS 1.3 crypto), DNS (default and explicit), tun interface (sing-box),
+# plus the ARM build under qemu-user. Everything ends up in ONE artifact: ALL-RESULTS (with SUMMARY.txt).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: xmid,    repo: XTLS/Xray-core,       tagre: '^v1\.8\.[0-9]+$',          go: '1.22.12', pkg: ./main,           tags: ''}
+          - {name: xlatest, repo: XTLS/Xray-core,       tagre: '^v[0-9]+\.[0-9]+\.[0-9]+$', go: stable,    pkg: ./main,           tags: ''}
+          - {name: sbmid,   repo: SagerNet/sing-box,    tagre: '^v1\.10\.[0-9]+$',         go: '1.23.8',  pkg: ./cmd/sing-box,   tags: 'with_utls,with_quic,with_reality_server'}
+          - {name: sblatest, repo: SagerNet/sing-box,   tagre: '^v[0-9]+\.[0-9]+\.[0-9]+$', go: stable,    pkg: ./cmd/sing-box,   tags: 'with_utls,with_quic,with_reality_server'}
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - name: Pick the tag and download the source
+        run: |
+          TAG=$(git ls-remote --tags --refs https://github.com/${{ matrix.repo }}.git \
+            | sed 's#.*refs/tags/##' | grep -E '${{ matrix.tagre }}' | sort -V | tail -1)
+          echo "tag: $TAG"
+          test -n "$TAG"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          git clone --depth 1 --branch "$TAG" https://github.com/${{ matrix.repo }}.git src
+          echo "go.mod requires: $(grep -m1 '^go ' src/go.mod)"
+          go version
+
+      - name: Build x86 (emulator) and arm (phones)
+        working-directory: src
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOTOOLCHAIN: local
+        run: |
+          TAGS='${{ matrix.tags }}'
+          GOARCH=386 go build -trimpath -tags "$TAGS" -ldflags "-s -w" -o ../core-386 ${{ matrix.pkg }}
+          GOARCH=arm GOARM=7 go build -trimpath -tags "$TAGS" -ldflags "-s -w" -o ../core-arm ${{ matrix.pkg }}
+          ls -l ../core-386 ../core-arm
+          echo "$TAG built with $(go version)" > ../build-info.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}
+          retention-days: 1
+          path: |
+            core-386
+            core-arm
+            build-info.txt
+
+  test:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        core:
+          - {name: xmid,     family: xray,    act: false}
+          - {name: xlatest,  family: xray,    act: false}
+          - {name: sbmid,    family: singbox, act: false}
+          - {name: sblatest, family: singbox, act: true}
+        api-level: [19, 26]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: bin-${{ matrix.core.name }}
+
+      - name: Make test configs
+        run: |
+          pip install -q cryptography
+          python3 tests/core-api19/gen_configs.py ${{ matrix.core.family }} ${{ matrix.core.act }} cfg
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run in the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: x86
+          target: default
+          script: bash tests/core-api19/emulator_test.sh ${{ matrix.core.family }} ${{ matrix.core.name }} ${{ matrix.api-level }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: part-${{ matrix.core.name }}-${{ matrix.api-level }}
+          retention-days: 1
+          path: out
+
+  arm:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        core:
+          - {name: xmid,     family: xray,    act: false}
+          - {name: xlatest,  family: xray,    act: false}
+          - {name: sbmid,    family: singbox, act: false}
+          - {name: sblatest, family: singbox, act: true}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: bin-${{ matrix.core.name }}
+
+      - name: Make test configs and run under qemu
+        run: |
+          pip install -q cryptography
+          python3 tests/core-api19/gen_configs.py ${{ matrix.core.family }} ${{ matrix.core.act }} cfg
+          bash tests/core-api19/qemu_test.sh ${{ matrix.core.family }} ${{ matrix.core.name }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: part-${{ matrix.core.name }}-arm
+          retention-days: 1
+          path: out
+
+  collect:
+    needs: [test, arm]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: all
+          merge-multiple: true
+
+      - name: Build SUMMARY.txt
+        run: |
+          grep -h '^RESULT' all/*/results.txt | sort > all/SUMMARY.txt || echo "no results found" > all/SUMMARY.txt
+          cat all/SUMMARY.txt
+          { echo '```'; cat all/SUMMARY.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ALL-RESULTS
+          path: all
+
+      - name: Remove the temporary artifacts
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts \
+              --jq '.artifacts[] | select(.name | startswith("part-") or startswith("bin-")) | .id'); do
+            gh api -X DELETE repos/${{ github.repository }}/actions/artifacts/$id
+          done
