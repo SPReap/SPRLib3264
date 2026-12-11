@@ -1,0 +1,171 @@
+name: Xray API 19 test
+
+# Manual run. Builds Xray-core with three Xray/Go combinations as a plain Linux binary (x86 for the emulator,
+# arm for real phones), starts each one in an emulator with Android 4.4 (API 19) and 8.0 (API 26 = control)
+# and checks two things: (1) the binary starts, (2) it moves traffic: SOCKS -> freedom, and SOCKS -> VLESS -> freedom
+# inside one process. The Result step prints one RESULT line per combination.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: old
+            tagre: '^v1\.8\.4$'
+            go: '1.20.14'
+          - name: mid
+            tagre: '^v1\.8\.[0-9]+$'
+            go: '1.22.12'
+          - name: latest
+            tagre: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+            go: 'stable'
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - name: Pick the Xray-core tag
+        run: |
+          TAG=$(git ls-remote --tags --refs https://github.com/XTLS/Xray-core.git \
+            | sed 's#.*refs/tags/##' | grep -E '${{ matrix.tagre }}' | sort -V | tail -1)
+          echo "Xray-core tag: $TAG"
+          test -n "$TAG"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Download Xray-core
+        run: |
+          git clone --depth 1 --branch "$TAG" https://github.com/XTLS/Xray-core.git
+          echo "go.mod requires: $(grep -m1 '^go ' Xray-core/go.mod)"
+          go version
+
+      - name: Build x86 (for the emulator) and arm (for phones)
+        working-directory: Xray-core
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOTOOLCHAIN: local
+        run: |
+          GOARCH=386 go build -trimpath -ldflags "-s -w" -o ../xray-386 ./main
+          GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" -o ../xray-arm ./main
+          ls -l ../xray-386 ../xray-arm
+          echo "$TAG built with $(go version)" > ../build-info.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xray-${{ matrix.name }}
+          path: |
+            xray-386
+            xray-arm
+            build-info.txt
+
+  test:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [old, mid, latest]
+        api-level: [19, 26]
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: xray-${{ matrix.name }}
+
+      - name: Test script
+        run: |
+          cat > test.sh <<'EOF'
+          #!/bin/bash
+          API="$1"; NAME="$2"
+          R="results-$NAME-$API.txt"
+          if [ ! -f xray-386 ]; then echo "RESULT $NAME api=$API: NO BINARY (the build failed)" | tee "$R"; exit 0; fi
+          cat build-info.txt
+          adb wait-for-device
+          echo "android sdk: $(adb shell getprop ro.build.version.sdk | tr -d '\r')"
+          adb shell cat /proc/version | tr -d '\r'
+          adb push xray-386 /data/local/tmp/xray
+          adb shell chmod 755 /data/local/tmp/xray
+          adb shell "/data/local/tmp/xray version; echo EXIT=\$?" | tr -d '\r' | tee version.txt
+          RUNS=NO
+          grep -q '^EXIT=0' version.txt && RUNS=YES
+
+          cat > c1.json <<'J'
+          {"log":{"loglevel":"debug"},
+           "inbounds":[{"listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"auth":"noauth","udp":false}}],
+           "outbounds":[{"protocol":"freedom"}]}
+          J
+          cat > c2.json <<'J'
+          {"log":{"loglevel":"debug"},
+           "inbounds":[
+            {"tag":"in","listen":"127.0.0.1","port":10818,"protocol":"socks","settings":{"auth":"noauth","udp":false}},
+            {"tag":"srv","listen":"127.0.0.1","port":10819,"protocol":"vless","settings":{"clients":[{"id":"5783a3e7-e373-51cd-8642-c83782b807c5"}],"decryption":"none"}}],
+           "outbounds":[
+            {"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":10819,"users":[{"id":"5783a3e7-e373-51cd-8642-c83782b807c5","encryption":"none"}]}]}},
+            {"tag":"direct","protocol":"freedom"}],
+           "routing":{"rules":[
+            {"type":"field","inboundTag":["in"],"outboundTag":"proxy"},
+            {"type":"field","inboundTag":["srv"],"outboundTag":"direct"}]}}
+          J
+          adb push c1.json /data/local/tmp/c1.json
+          adb push c2.json /data/local/tmp/c2.json
+
+          mkdir -p www; echo sparrow-ok > www/hello.txt
+          python3 -m http.server 8000 --bind 0.0.0.0 --directory www > http.log 2>&1 &
+          HTTP=$!
+          sleep 2
+
+          check() {  # $1 = config, $2 = port, $3 = log
+            adb shell /data/local/tmp/xray run -c "/data/local/tmp/$1" > "$3" 2>&1 &
+            local PID=$!
+            sleep 6
+            adb forward "tcp:$2" "tcp:$2" > /dev/null
+            local ANS
+            ANS=$(curl -s -m 20 --socks5 "127.0.0.1:$2" http://10.0.2.2:8000/hello.txt)
+            kill $PID 2>/dev/null
+            [ "$ANS" = "sparrow-ok" ] && echo PASS || echo FAIL
+          }
+          SOCKS=$(check c1.json 10808 x1.log)
+          VLESS=$(check c2.json 10818 x2.log)
+          kill $HTTP 2>/dev/null
+
+          echo "RESULT $NAME api=$API: starts=$RUNS socks-freedom=$SOCKS vless-loopback=$VLESS" | tee "$R"
+          echo "--- x1.log (first lines)"; head -15 x1.log
+          echo "--- x2.log (first lines)"; head -15 x2.log
+          EOF
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run in the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: x86
+          target: default
+          script: bash test.sh ${{ matrix.api-level }} ${{ matrix.name }}
+
+      - name: Result
+        if: always()
+        run: |
+          cat results-*.txt || echo "RESULT ${{ matrix.name }} api=${{ matrix.api-level }}: no result file (the emulator step failed)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xray-test-${{ matrix.name }}-${{ matrix.api-level }}
+          path: |
+            results-*.txt
+            version.txt
+            x1.log
+            x2.log
+            build-info.txt
